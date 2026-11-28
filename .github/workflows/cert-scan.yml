@@ -1,0 +1,282 @@
+name: Scan Docker image for certificates
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_name:
+        description: "Docker image. Examples: nginx, nginx:1.27, localhost:5000/app:1.0, nginx@sha256:abc..."
+        required: true
+        type: string
+
+      image_version:
+        description: "Optional tag. Leave empty when image_name already contains :tag or @sha256:digest (defaults to latest)"
+        required: false
+        default: ""
+        type: string
+
+      cert_name:
+        description: "Text to search for in the certificate subject/issuer (case-insensitive). Example: Himanshu"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  check-certificates:
+    runs-on: ubuntu-latest
+
+    env:
+      # Inputs are passed through env (never interpolated into scripts)
+      # so quotes or shell syntax in them cannot break or inject commands.
+      IMAGE_NAME: ${{ inputs.image_name }}
+      IMAGE_VERSION: ${{ inputs.image_version }}
+      CERT_NAME: ${{ inputs.cert_name }}
+      RESULTS_DIR: certificate-results
+
+    steps:
+      - name: Build image reference
+        id: image
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          trim() {
+            local s="$1"
+            s="${s#"${s%%[![:space:]]*}"}"
+            s="${s%"${s##*[![:space:]]}"}"
+            printf '%s' "$s"
+          }
+
+          name="$(trim "$IMAGE_NAME")"
+          version="$(trim "$IMAGE_VERSION")"
+          cert_name="$(trim "$CERT_NAME")"
+
+          if [[ -z "$name" ]]; then
+            echo "::error::image_name cannot be empty"
+            exit 1
+          fi
+
+          if [[ -z "$cert_name" ]]; then
+            echo "::error::cert_name cannot be empty"
+            exit 1
+          fi
+
+          # A tag can only appear in the last path component, so a registry
+          # port (localhost:5000/app) is not mistaken for a tag.
+          last_component="${name##*/}"
+
+          if [[ "$name" == *@* ]]; then
+            ref_kind="digest"
+          elif [[ "$last_component" == *:* ]]; then
+            ref_kind="tag"
+          else
+            ref_kind="none"
+          fi
+
+          if [[ "$ref_kind" != "none" && -n "$version" ]]; then
+            echo "::error::image_name already contains a ${ref_kind}; leave image_version empty."
+            exit 1
+          fi
+
+          if [[ "$ref_kind" == "none" ]]; then
+            image="${name}:${version:-latest}"
+          else
+            image="$name"
+          fi
+
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "Final Docker image: $image"
+
+      - name: Pull Docker image
+        env:
+          IMAGE: ${{ steps.image.outputs.image }}
+        run: |
+          set -euo pipefail
+          docker pull "$IMAGE"
+
+      - name: Extract certificate files from image
+        env:
+          IMAGE: ${{ steps.image.outputs.image }}
+        run: |
+          set -euo pipefail
+
+          # Export the image filesystem instead of running it, so images
+          # without a shell, find or openssl (distroless, scratch) work too.
+          # The dummy command is never run; it lets images with no CMD be created.
+          cid="$(docker create "$IMAGE" /scan-placeholder)"
+          docker export "$cid" -o "$RUNNER_TEMP/rootfs.tar"
+          docker rm "$cid" >/dev/null
+
+          mkdir -p "$RUNNER_TEMP/rootfs"
+
+          # Copy out only regular (or hard-linked) files with certificate
+          # extensions. Symlinks are skipped, so the same file is not counted twice.
+          python3 - "$RUNNER_TEMP/rootfs.tar" "$RUNNER_TEMP/rootfs" <<'PY'
+          import os
+          import sys
+          import tarfile
+
+          src, dest = sys.argv[1], sys.argv[2]
+          exts = (".crt", ".cer", ".cert", ".pem", ".der")
+
+          with tarfile.open(src) as tf:
+              for member in tf:
+                  if not (member.isreg() or member.islnk()):
+                      continue
+                  if not member.name.lower().endswith(exts):
+                      continue
+                  rel = os.path.normpath(member.name.lstrip("/"))
+                  if rel.startswith(".."):
+                      continue
+                  data = tf.extractfile(member)
+                  if data is None:
+                      continue
+                  out = os.path.join(dest, rel)
+                  os.makedirs(os.path.dirname(out), exist_ok=True)
+                  with open(out, "wb") as fh:
+                      fh.write(data.read())
+          PY
+
+          rm -f "$RUNNER_TEMP/rootfs.tar"
+
+      - name: Find certificates matching requested name
+        id: scan
+        run: |
+          set -euo pipefail
+
+          rootfs="$RUNNER_TEMP/rootfs"
+          work="$RUNNER_TEMP/split"
+          mkdir -p "$RESULTS_DIR" "$work"
+
+          all_files="$RESULTS_DIR/all-certificate-files.txt"
+          result="$RESULTS_DIR/matching-certificates.txt"
+          skipped="$RESULTS_DIR/unreadable-files.txt"
+          : > "$skipped"
+
+          (cd "$rootfs" && find . -type f | sed 's|^\.||' | LC_ALL=C sort) > "$all_files"
+
+          {
+            echo "Docker Image: $IMAGE"
+            echo "Search Name: $CERT_NAME"
+            echo ""
+            echo "=============================================="
+            echo "Matching Certificates"
+            echo "=============================================="
+          } > "$result"
+
+          shopt -s nullglob
+
+          files=0
+          certs=0
+          matches=0
+
+          while IFS= read -r path; do
+            [[ -z "$path" ]] && continue
+            files=$((files + 1))
+            file="${rootfs}${path}"
+            rm -f "$work"/cert-*.pem
+
+            if grep -qE -e '-----BEGIN ([A-Z0-9]+ )?CERTIFICATE-----' "$file"; then
+              # PEM: split bundles so every certificate is checked, not just the first.
+              awk -v dir="$work" '
+                /-----BEGIN ([A-Z0-9]+ )?CERTIFICATE-----/ { n++; out = sprintf("%s/cert-%05d.pem", dir, n); inside = 1 }
+                inside { print > out }
+                /-----END ([A-Z0-9]+ )?CERTIFICATE-----/ { if (inside) { close(out); inside = 0 } }
+              ' "$file"
+            elif openssl x509 -inform DER -in "$file" -out "$work/cert-00001.pem" 2>/dev/null; then
+              : # DER certificate converted to PEM
+            fi
+
+            parts=("$work"/cert-*.pem)
+            if [[ ${#parts[@]} -eq 0 ]]; then
+              echo "$path" >> "$skipped"
+              continue
+            fi
+
+            index=0
+            for part in "${parts[@]}"; do
+              index=$((index + 1))
+              info="$(openssl x509 -in "$part" -noout -subject -issuer -dates 2>/dev/null)" || continue
+              certs=$((certs + 1))
+
+              names="$(grep -E '^(subject|issuer)' <<<"$info" || true)"
+              if grep -qiF -- "$CERT_NAME" <<<"$names"; then
+                matches=$((matches + 1))
+                label="$path"
+                if [[ ${#parts[@]} -gt 1 ]]; then
+                  label="$path (#${index} of ${#parts[@]} in bundle)"
+                fi
+                {
+                  echo ""
+                  echo "Certificate: $label"
+                  echo "$info"
+                  echo "----------------------------------------------"
+                } >> "$result"
+              fi
+            done
+          done < "$all_files"
+
+          if [[ "$matches" -eq 0 ]]; then
+            {
+              echo ""
+              echo "No certificates matching '$CERT_NAME' were found."
+            } >> "$result"
+          fi
+
+          unreadable="$(wc -l < "$skipped" | tr -d ' ')"
+
+          {
+            echo "files=$files"
+            echo "certs=$certs"
+            echo "matches=$matches"
+            echo "unreadable=$unreadable"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Certificate files: $files | Certificates parsed: $certs | Matches: $matches | Unreadable files: $unreadable"
+          echo ""
+          cat "$result"
+        env:
+          IMAGE: ${{ steps.image.outputs.image }}
+
+      - name: Create GitHub Actions Summary
+        if: always()
+        env:
+          IMAGE: ${{ steps.image.outputs.image }}
+          FILES: ${{ steps.scan.outputs.files }}
+          CERTS: ${{ steps.scan.outputs.certs }}
+          MATCHES: ${{ steps.scan.outputs.matches }}
+          UNREADABLE: ${{ steps.scan.outputs.unreadable }}
+        run: |
+          result="$RESULTS_DIR/matching-certificates.txt"
+
+          {
+            echo "# Docker Certificate Check"
+            echo ""
+            echo "| Property | Value |"
+            echo "|---|---|"
+            echo "| Docker Image | \`${IMAGE:-n/a}\` |"
+            echo "| Certificate Search | \`$CERT_NAME\` |"
+            echo "| Certificate files found | ${FILES:-n/a} |"
+            echo "| Certificates parsed | ${CERTS:-n/a} |"
+            echo "| Matches | ${MATCHES:-n/a} |"
+            echo "| Unreadable files | ${UNREADABLE:-n/a} |"
+            echo ""
+            echo "## Matching Certificates"
+            echo ""
+            echo '```text'
+            if [[ -f "$result" ]]; then
+              cat "$result"
+            else
+              echo "No result was generated."
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: certificate-results
+          path: certificate-results/
+          if-no-files-found: warn
