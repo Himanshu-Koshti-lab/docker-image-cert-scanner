@@ -1,93 +1,61 @@
 # docker-image-cert-scanner
 
-GitHub Actions practice workflows that pull a Docker image, find the certificate files inside it, and report the certificates whose **subject or issuer** contains a given name.
+A GitHub Actions workflow that pulls a Docker image, finds every certificate file inside it, and reports the certificates whose **subject or issuer** contains a given name.
 
-All workflows are **manual** (`workflow_dispatch`). Run them from **Actions → _select workflow_ → Run workflow**, or with the GitHub CLI:
+## Workflow: `cert-scan.yml` — Scan Docker image for certificates
+
+File: [`.github/workflows/cert-scan.yml`](.github/workflows/cert-scan.yml) · Trigger: manual (`workflow_dispatch`)
+
+### Inputs
+
+| Input | Required | Description |
+|---|---|---|
+| `image_name` | yes | Image reference: `nginx`, `nginx:1.27`, `ghcr.io/org/app:1.0`, `localhost:5000/app`, or `nginx@sha256:…` |
+| `image_version` | no | Tag to add when `image_name` has none. Defaults to `latest`. Must be empty if `image_name` already has a tag or digest |
+| `cert_name` | yes | Text to search for in the certificate subject/issuer (case-insensitive, matched literally), e.g. `Himanshu` |
+
+### Run it
+
+From **Actions → Scan Docker image for certificates → Run workflow**, or with the GitHub CLI:
 
 ```bash
-gh workflow run <workflow-file>.yml -f image_name=nginx -f image_version=1.27
+gh workflow run cert-scan.yml -f image_name=nginx -f image_version=1.27 -f cert_name=DigiCert
+gh workflow run cert-scan.yml -f image_name=nginx@sha256:<digest> -f cert_name=Himanshu
 ```
 
-## How they work (common flow)
+### Steps
 
-1. **Build image reference** – combines `image_name` and `image_version` into one reference (defaults to `:latest`).
-2. **Pull Docker image** – `docker pull` on the runner.
-3. **Scan** – runs the image as root with `/bin/sh` and runs `find /` for `*.crt`, `*.cer`, `*.pem`, `*.der`. Then runs `openssl x509 -subject -issuer -dates` on each file and matches the output against the search name (case-insensitive).
-4. **Job summary** – writes a results table to the run's summary page.
-5. **Upload artifact** – saves the result file(s) as a build artifact.
+1. **Build image reference** – trims the inputs and checks they're valid, then builds the final image reference. A tag is only looked for in the last path component, so a registry port such as `localhost:5000/app` is not mistaken for a tag.
+2. **Pull Docker image** – `docker pull`.
+3. **Extract certificate files** – runs `docker create` + `docker export` on the image and copies out the regular files ending in `.crt`, `.cer`, `.cert`, `.pem`, `.der` (case-insensitive). The image is **never run**, so images without a shell, `find` or `openssl` (distroless, `scratch`) work too. Symlinks are skipped so the same file isn't counted twice.
+4. **Find matching certificates** – checks each file on the runner with the runner's own `openssl`:
+   - PEM files are split, so **every certificate in a bundle** (e.g. `/etc/ssl/certs/ca-certificates.crt`) is checked, not just the first.
+   - DER files are decoded with `-inform DER`.
+   - Files that contain no certificate (e.g. a `.pem` private key) are listed as unreadable.
+5. **Job summary** – a table on the run page with the counts of files, certificates parsed, matches and unreadable files, followed by the matching certificates.
+6. **Upload results** – the `certificate-results` artifact:
 
-## Workflows
+| File | Contents |
+|---|---|
+| `matching-certificates.txt` | Path (and position in the bundle), subject, issuer, validity dates of each match |
+| `all-certificate-files.txt` | Every certificate-like file found in the image |
+| `unreadable-files.txt` | Files with a certificate extension that contain no certificate openssl can read |
 
-| Workflow file | Display name | Search name | Image ref formats | Artifact |
-|---|---|---|---|---|
-| [`withCertName.yml`](.github/workflows/withCertName.yml) | Check Docker by cert name | **Input** (`cert_name`) | name, `name:tag`, `name@sha256:…` | `matching-certificate-results` |
-| [`certScan.yml`](.github/workflows/certScan.yml) | Check cert in image | `Himanshu` (hard-coded) | name, `name:tag`, `name@sha256:…` | `himanshu-certificate-results` |
-| [`scanWithSha.yml`](.github/workflows/scanWithSha.yml) | Check Docker Image Certificates using Sha | `Himanshu` (hard-coded) | name, `name:tag`, `repo/name:tag`, `name@sha256:…` | `docker-certificate-results` |
-| [`simple-workflow.yml`](.github/workflows/simple-workflow.yml) | Check Docker Image Certificates | `Himanshu` (hard-coded) | name + tag only | `docker-certificate-results` |
+### Safety
 
-### 1. `withCertName.yml` — Check Docker by cert name *(recommended)*
+- Inputs reach the scripts only through environment variables, never through `${{ }}` inside `run:`. Quotes, `$(...)` or other shell syntax in an input cannot break or inject commands.
+- The workflow token is limited to `permissions: contents: read`.
 
-The most complete version: the search text is an input instead of being hard-coded.
+## History
 
-| Input | Required | Description |
-|---|---|---|
-| `image_name` | yes | `nginx`, `nginx:1.27`, or `nginx@sha256:…` |
-| `image_version` | no | Tag. Leave empty if `image_name` already has a tag or digest |
-| `cert_name` | yes | Text to look for in the certificate subject/issuer, e.g. `Himanshu` |
+Before this workflow, the repo had four practice workflows (`simple-workflow.yml`, `scanWithSha.yml`, `certScan.yml`, `withCertName.yml`). They ran the image's own `/bin/sh` and `openssl`, so they:
 
-- Passes `cert_name` and each certificate path into the container through environment variables (`-e`), not by inserting them into the script text, so quotes or spaces in the values can't break the command.
-- The result file lists **only matching certificates** (path, subject, issuer, validity dates).
-- Fails if `image_version` is given together with a tag or digest in `image_name`.
+- failed on distroless/scratch images;
+- read only the first certificate in a bundle;
+- skipped DER files;
+- mistook a registry port for a tag.
 
-```bash
-gh workflow run withCertName.yml -f image_name=nginx:1.27 -f cert_name=Himanshu
-```
-
-### 2. `certScan.yml` — Check cert in image
-
-Same flow as above, but the search name is hard-coded to `Himanshu`.
-
-| Input | Required | Description |
-|---|---|---|
-| `image_name` | yes | `nginx`, `nginx:1.27`, or `nginx@sha256:…` |
-| `image_version` | no | Tag. Leave empty if `image_name` already has a tag or digest |
-
-- Starts one container per certificate file and lists only the matches in `himanshu-certificates.txt`.
-
-### 3. `scanWithSha.yml` — Check Docker Image Certificates using Sha
-
-Adds digest (`@sha256:`) support and more detailed tag checks to the simple workflow.
-
-| Input | Required | Description |
-|---|---|---|
-| `image_name` | yes | `nginx`, `nginx:1.27`, `myrepo/app:1.0`, or `nginx@sha256:…` |
-| `image_version` | no | Tag. Leave empty if `image_name` already has a tag or digest |
-
-- Lists **all** certificate files found, then checks them all in one container (faster than one container per file).
-- Prints the final line `RESULT: Himanshu certificate FOUND / NOT FOUND`.
-- Uploads the whole `certificate-results/` folder (`certificates.txt`, `all-certificates.txt`).
-
-### 4. `simple-workflow.yml` — Check Docker Image Certificates
-
-The first, simplest version.
-
-| Input | Required | Description |
-|---|---|---|
-| `image_name` | yes | `nginx` or `myregistry/myapp` (without a tag) |
-| `image_version` | no | Tag. Defaults to `latest` |
-
-- Always builds `image_name:image_version`, so `image_name` can't include a tag or digest.
-- If the image has no `openssl`, it falls back to a plain-text `grep` of the certificate file.
-- No `set -euo pipefail`, so a failing step may not stop the job.
-
-## Known limitations
-
-- **Image needs `/bin/sh`, `find` and `openssl`.** Distroless/scratch images fail. Without `openssl`, certificates are skipped silently (only `simple-workflow.yml` has a fallback).
-- **`.der` files are not decoded.** `openssl x509` reads PEM by default, so DER certificates need `-inform DER`.
-- **Only the first certificate in a bundle is checked.** Files like `/etc/ssl/certs/ca-certificates.crt` hold many certificates, but `openssl x509` reads just the first one.
-- **A registry with a port is treated as a tag.** `localhost:5000/app` matches the `*:*` check in `certScan.yml`, `withCertName.yml` and `scanWithSha.yml`, so it is pulled as written (`:latest` is not added) and `image_version` is rejected.
-- **`certScan.yml` puts the certificate path inside a single-quoted shell string.** A path containing `'` breaks the command.
-- **Inputs are inserted straight into `run:` scripts** (`${{ inputs.* }}`). This is low risk because only people with write access can trigger `workflow_dispatch`, but passing inputs through `env:` is the safer pattern.
+All four were replaced by `cert-scan.yml`. They are still in the git history.
 
 ## License
 
